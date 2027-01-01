@@ -2,14 +2,17 @@
 """ghostnote - a private, encrypted notebook for your terminal.
 
 Your notes live only on your device, encrypted with your password
-(Fernet/AES via PBKDF2). Nothing is uploaded anywhere. Forget the
-password and the notes are gone forever - that is the point.
+(PBKDF2 + encrypt-then-MAC, Python stdlib only - no installs needed).
+Nothing is uploaded anywhere. Forget the password and the notes are
+gone forever - that is the point.
 
 Usage:
   ghostnote            list notes
   ghostnote add        write a new note
   ghostnote read 3     read note number 3
-  ghostnote del 3      delete note number 3
+  ghostnote edit 3     edit note number 3
+  ghostnote search x   find notes containing x
+  ghostnote del 3      delete note number 3 (asks first)
 """
 
 import getpass
@@ -98,6 +101,14 @@ def edit_text(initial: str = "") -> str:
     return text
 
 
+def note_index() -> int:
+    try:
+        return int(sys.argv[2]) - 1
+    except ValueError:
+        print("  Give me a note number, like: ghostnote read 3")
+        sys.exit(1)
+
+
 def main() -> None:
     print(f"{PURPLE}{BOLD}  幽霊ノート ghostnote{RESET} {DIM}// private. encrypted. yours. 雪の街{RESET}")
     password = getpass.getpass("  password: ")
@@ -122,15 +133,45 @@ def main() -> None:
         print(f"  {CYAN}saved as note {len(notes)}.{RESET}")
 
     elif cmd == "read" and len(sys.argv) > 2:
-        i = int(sys.argv[2]) - 1
+        i = note_index()
         if 0 <= i < len(notes):
             print(f"\n{DIM}  {notes[i]['at']}{RESET}\n  {notes[i]['text']}\n")
         else:
             print("  No such note.")
 
-    elif cmd == "del" and len(sys.argv) > 2:
-        i = int(sys.argv[2]) - 1
+    elif cmd == "edit" and len(sys.argv) > 2:
+        i = note_index()
         if 0 <= i < len(notes):
+            text = edit_text(notes[i]["text"])
+            if not text:
+                print("  Empty note, kept the old one.")
+                return
+            notes[i]["text"] = text
+            notes[i]["at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            save_notes(vault, notes)
+            print(f"  {CYAN}note {i + 1} updated.{RESET}")
+        else:
+            print("  No such note.")
+
+    elif cmd == "search" and len(sys.argv) > 2:
+        query = " ".join(sys.argv[2:]).lower()
+        hits = [(i, n) for i, n in enumerate(notes, 1)
+                if query in n["text"].lower()]
+        if not hits:
+            print(f"  {DIM}nothing matches. the ghost found no trace.{RESET}")
+        for i, note in hits:
+            first = note["text"].splitlines()[0][:50]
+            print(f"  {CYAN}{i}.{RESET} {first} {DIM}{note['at']}{RESET}")
+
+    elif cmd == "del" and len(sys.argv) > 2:
+        i = note_index()
+        if 0 <= i < len(notes):
+            first = notes[i]["text"].splitlines()[0][:50]
+            answer = input(f'  Delete note {i + 1} ("{first}")? '
+                           "This cannot be undone. [y/N] ")
+            if answer.strip().lower() != "y":
+                print("  Kept. The ghost holds on to it.")
+                return
             notes.pop(i)
             save_notes(vault, notes)
             print("  Deleted. It never existed.")
