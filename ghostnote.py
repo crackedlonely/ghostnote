@@ -12,7 +12,6 @@ Usage:
   ghostnote del 3      delete note number 3
 """
 
-import base64
 import getpass
 import json
 import os
@@ -22,9 +21,8 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from cryptography.fernet import Fernet, InvalidToken
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+import hashlib
+import hmac
 
 VAULT = Path.home() / ".ghostnote.vault"
 SALT_FILE = Path.home() / ".ghostnote.salt"
@@ -42,23 +40,50 @@ def derive_key(password: str) -> bytes:
     else:
         salt = os.urandom(16)
         SALT_FILE.write_bytes(salt)
-    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
-                     salt=salt, iterations=480_000)
-    return base64.urlsafe_b64encode(kdf.derive(password.encode()))
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 480_000)
 
 
-def load_notes(fernet: Fernet) -> list:
+class Vault:
+    """Encrypt-then-MAC with a SHA-256 keystream. Stdlib only, so it
+    installs anywhere - including Termux, where cryptography needs Rust."""
+
+    def __init__(self, key: bytes):
+        self.key = key
+
+    def _keystream(self, nonce: bytes, length: int) -> bytes:
+        out, counter = b"", 0
+        while len(out) < length:
+            out += hmac.new(self.key, nonce + counter.to_bytes(4, "big"),
+                            hashlib.sha256).digest()
+            counter += 1
+        return out[:length]
+
+    def encrypt(self, data: bytes) -> bytes:
+        nonce = os.urandom(16)
+        cipher = bytes(a ^ b for a, b in zip(data, self._keystream(nonce, len(data))))
+        tag = hmac.new(self.key, nonce + cipher, hashlib.sha256).digest()
+        return nonce + tag + cipher
+
+    def decrypt(self, blob: bytes) -> bytes:
+        nonce, tag, cipher = blob[:16], blob[16:48], blob[48:]
+        expected = hmac.new(self.key, nonce + cipher, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected):
+            raise ValueError("bad password")
+        return bytes(a ^ b for a, b in zip(cipher, self._keystream(nonce, len(cipher))))
+
+
+def load_notes(vault: Vault) -> list:
     if not VAULT.exists():
         return []
     try:
-        return json.loads(fernet.decrypt(VAULT.read_bytes()))
-    except InvalidToken:
+        return json.loads(vault.decrypt(VAULT.read_bytes()))
+    except ValueError:
         print("Wrong password. The ghost stays silent.")
         sys.exit(1)
 
 
-def save_notes(fernet: Fernet, notes: list) -> None:
-    VAULT.write_bytes(fernet.encrypt(json.dumps(notes).encode()))
+def save_notes(vault: Vault, notes: list) -> None:
+    VAULT.write_bytes(vault.encrypt(json.dumps(notes).encode()))
     VAULT.chmod(0o600)
 
 
@@ -81,8 +106,8 @@ def main() -> None:
         if password != again:
             print("  Passwords do not match.")
             return
-    fernet = Fernet(derive_key(password))
-    notes = load_notes(fernet)
+    vault = Vault(derive_key(password))
+    notes = load_notes(vault)
 
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
 
@@ -93,7 +118,7 @@ def main() -> None:
             return
         notes.append({"text": text,
                       "at": datetime.now().strftime("%Y-%m-%d %H:%M")})
-        save_notes(fernet, notes)
+        save_notes(vault, notes)
         print(f"  {CYAN}saved as note {len(notes)}.{RESET}")
 
     elif cmd == "read" and len(sys.argv) > 2:
@@ -107,7 +132,7 @@ def main() -> None:
         i = int(sys.argv[2]) - 1
         if 0 <= i < len(notes):
             notes.pop(i)
-            save_notes(fernet, notes)
+            save_notes(vault, notes)
             print("  Deleted. It never existed.")
         else:
             print("  No such note.")
